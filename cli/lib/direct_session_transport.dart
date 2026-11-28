@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:rhr_bridge/direct_signaling.dart';
 import 'package:rhr_bridge/direct_webrtc.dart';
+import 'package:rhr_bridge/session_link.dart';
 import 'package:webrtc_dart/webrtc_dart.dart';
 
 import 'relay_race.dart';
@@ -34,18 +35,30 @@ final class DirectTransportFailure implements Exception {
   String toString() => message;
 }
 
-/// Uses the relay for text control messages and WebRTC for tunnel payloads.
-/// Binary relay frames are protocol errors in this mode.
+/// Uses the relay for text control messages and WebRTC for tunnel payloads,
+/// automatically falling back to a dedicated binary-WS relay channel (`/f/...`)
+/// when direct ICE cannot connect (e.g. symmetric cellular CGNAT).
+/// Binary frames on the signaling socket remain protocol errors.
 final class DirectSessionTransport implements SessionTransport {
   DirectSessionTransport(
     this._relay, {
     this.offerTimeout = const Duration(seconds: 20),
     this.connectionTimeout = const Duration(seconds: 20),
+    this.fallbackTimeout = const Duration(seconds: 15),
+    this.fallbackBaseUrl,
+    this.allowRelayFallback = true,
   }) {
     _payloadReady.future.ignore();
+    unawaited(
+      _relay.selectedRelay.then<void>(
+        (relay) => _selectedRelayUrl = relay,
+        onError: (_, _) {},
+      ),
+    );
     _directZone = Zone.current.fork(
       specification: ZoneSpecification(
         handleUncaughtError: (self, parent, zone, error, stack) {
+          if (_fallbackAttempted) return;
           _fail('direct WebRTC runtime failure: $error', stack: stack);
         },
       ),
@@ -53,6 +66,7 @@ final class DirectSessionTransport implements SessionTransport {
     _directZone.run(() {
       _peer = DirectWebRtcPeer(
         onSignal: (signal) {
+          if (_fallbackAttempted) return;
           try {
             _relay.sendControl(signal.encode());
           } on Object catch (error, stack) {
@@ -62,6 +76,7 @@ final class DirectSessionTransport implements SessionTransport {
       );
       _peer.messages.listen(
         (frame) {
+          if (_fallbackAttempted) return;
           if (!_directReady) {
             _fail('direct payload arrived before WebRTC became ready');
             return;
@@ -69,11 +84,12 @@ final class DirectSessionTransport implements SessionTransport {
           if (!_events.isClosed) _events.add(frame);
         },
         onError: (Object error, StackTrace stack) {
+          if (_fallbackAttempted) return;
           _fail('direct WebRTC receive failed: $error', stack: stack);
         },
       );
       _peer.connectionStates.listen((state) {
-        if (_closed || _failure != null) return;
+        if (_closed || _failure != null || _fallbackAttempted) return;
         // `disconnected` is transient by definition: the ICE layer raises it on
         // a SINGLE missed consent check — one STUN binding request with a 2s
         // wait and no retransmit — and clears it again on the next success.
@@ -116,6 +132,9 @@ final class DirectSessionTransport implements SessionTransport {
   final RelayControlTransport _relay;
   final Duration offerTimeout;
   final Duration connectionTimeout;
+  final Duration fallbackTimeout;
+  final String? fallbackBaseUrl;
+  final bool allowRelayFallback;
   final _events = StreamController<Object>();
   final _payloadReady = Completer<void>();
   late final Zone _directZone;
@@ -123,10 +142,16 @@ final class DirectSessionTransport implements SessionTransport {
   late final StreamSubscription<String> _relaySubscription;
   Timer? _offerTimer;
   Timer? _candidateTimer;
+  Timer? _fallbackTimer;
   DirectDescriptionSignal? _pendingOffer;
   Future<void>? _negotiation;
+  String? _selectedRelayUrl;
+  WebSocket? _fallbackSocket;
+  StreamSubscription<Object?>? _fallbackSubscription;
   var _remoteCandidatesComplete = false;
   var _directReady = false;
+  var _fallbackAttempted = false;
+  var _fallbackReady = false;
 
   /// How far direct negotiation got. A direct path that dies silently is the
   /// hardest failure here to act on — "direct WebRTC connection failed" says
@@ -168,6 +193,26 @@ final class DirectSessionTransport implements SessionTransport {
     final failure = _failure;
     if (failure != null) throw failure;
     if (_closed) throw StateError('direct session transport is closed');
+    if (_fallbackReady) {
+      final socket = _fallbackSocket;
+      if (socket == null) {
+        throw const DirectTransportFailure(
+          'relay fallback payload path is closed',
+          transient: true,
+        );
+      }
+      try {
+        socket.add(message);
+      } on Object catch (error, stack) {
+        final failure = DirectTransportFailure(
+          'relay fallback payload send failed: $error',
+          transient: true,
+        );
+        _fail(failure.message, stack: stack, transient: true);
+        throw failure;
+      }
+      return;
+    }
     if (!_directReady) {
       throw const DirectTransportFailure(
         'direct WebRTC payload path is not ready',
@@ -194,6 +239,7 @@ final class DirectSessionTransport implements SessionTransport {
     _closed = true;
     _offerTimer?.cancel();
     _candidateTimer?.cancel();
+    _fallbackTimer?.cancel();
     if (!_payloadReady.isCompleted) {
       _payloadReady.completeError(
         const DirectTransportFailure(
@@ -202,6 +248,11 @@ final class DirectSessionTransport implements SessionTransport {
       );
     }
     await _relaySubscription.cancel();
+    await _fallbackSubscription?.cancel();
+    try {
+      await _fallbackSocket?.close(1000, 'session closed');
+    } catch (_) {}
+    _fallbackSocket = null;
     await _peer.close();
     if (!_events.isClosed) await _events.close();
     await _relay.close();
@@ -211,8 +262,10 @@ final class DirectSessionTransport implements SessionTransport {
     final decoded = _decodeControl(message);
     switch (decoded) {
       case DirectSignal signal:
+        if (_fallbackAttempted) return;
         unawaited(
           _handleSignal(signal).catchError((Object error, StackTrace stack) {
+            if (_fallbackAttempted) return;
             _fail(
               'direct WebRTC negotiation failed: $error',
               stack: stack,
@@ -221,8 +274,13 @@ final class DirectSessionTransport implements SessionTransport {
             );
           }),
         );
+      case _FallbackReady():
+        if (!_fallbackAttempted || _fallbackReady || _closed || _failure != null) {
+          return;
+        }
+        unawaited(_connectFallback(decoded));
       case _DeviceInfo():
-        if (_pendingOffer == null && !_directReady)
+        if (_pendingOffer == null && !_directReady && !_fallbackAttempted)
           _offerTimer ??= Timer(
             offerTimeout,
             () => _fail(
@@ -234,7 +292,9 @@ final class DirectSessionTransport implements SessionTransport {
       case _ApplicationControl():
         if (!_events.isClosed) _events.add(message);
       case _InvalidDirectControl(:final error):
-        _fail('invalid direct signaling message: $error');
+        if (!_fallbackAttempted) {
+          _fail('invalid direct signaling message: $error');
+        }
     }
   }
 
@@ -284,9 +344,10 @@ final class DirectSessionTransport implements SessionTransport {
 
   Future<void> _negotiate(DirectDescriptionSignal offer) async {
     await _peer.acceptOffer(offer);
+    if (_closed || _failure != null || _fallbackAttempted) return;
     _stage = _connectingStage;
     await _peer.waitUntilOpen(timeout: connectionTimeout);
-    if (_closed || _failure != null) return;
+    if (_closed || _failure != null || _fallbackAttempted) return;
     _directReady = true;
     _stage = 'open';
     if (!_payloadReady.isCompleted) _payloadReady.complete();
@@ -295,6 +356,147 @@ final class DirectSessionTransport implements SessionTransport {
 
   static const _connectingStage =
       'offer accepted, waiting for the data channel to open';
+  static const _fallbackStage =
+      'direct path unavailable, opening relay fallback';
+
+  String? _effectiveFallbackBase() {
+    final candidate = fallbackBaseUrl ?? _selectedRelayUrl;
+    if (candidate == null) return null;
+    final parsed = Uri.tryParse(candidate);
+    if (parsed == null || !isAllowedRelay(parsed)) return null;
+    return candidate;
+  }
+
+  bool _beginFallback(String reason) {
+    if (!allowRelayFallback || _fallbackAttempted || _closed) return false;
+    if (_effectiveFallbackBase() == null) return false;
+    _fallbackAttempted = true;
+    _stage = _fallbackStage;
+    _offerTimer?.cancel();
+    _candidateTimer?.cancel();
+    unawaited(_peer.close());
+    stderr.writeln(
+      '[rhr] direct WebRTC path unavailable ($reason); falling back to relay',
+    );
+    try {
+      _relay.sendControl(jsonEncode(const {'t': 'fallback_request'}));
+    } on Object catch (error, stack) {
+      _fail(
+        'could not request relay fallback: $error',
+        stack: stack,
+        transient: true,
+        unreachable: true,
+      );
+      return true;
+    }
+    _fallbackTimer = Timer(
+      fallbackTimeout,
+      () => _fail(
+        'relay fallback did not become ready',
+        transient: true,
+        unreachable: true,
+      ),
+    );
+    return true;
+  }
+
+  Future<void> _connectFallback(_FallbackReady ready) async {
+    final base = _effectiveFallbackBase();
+    final target = base == null
+        ? null
+        : resolveFallbackEndpoint(
+            base,
+            path: ready.path,
+            url: ready.url,
+            role: 'host',
+          );
+    if (target == null) {
+      _fail(
+        'relay offered an invalid fallback endpoint',
+        transient: true,
+        unreachable: true,
+      );
+      return;
+    }
+    try {
+      final socket = await WebSocket.connect(
+        target,
+        compression: CompressionOptions.compressionOff,
+      ).timeout(fallbackTimeout);
+      if (_closed || _failure != null) {
+        await socket.close(1000, 'session closed');
+        return;
+      }
+      socket.pingInterval = const Duration(seconds: 20);
+      _fallbackSocket = socket;
+      _fallbackSubscription = socket.listen(
+        (message) {
+          if (_closed || _failure != null) return;
+          if (message is String) {
+            if (!_fallbackReady && _isFallbackBarrierReady(message)) {
+              _fallbackReady = true;
+              _stage = 'open';
+              _fallbackTimer?.cancel();
+              if (!_payloadReady.isCompleted) _payloadReady.complete();
+              stderr.writeln('[rhr] relay fallback payload path is ready');
+            }
+            return;
+          }
+          if (message is List<int>) {
+            if (!_fallbackReady) {
+              _fail(
+                'relay fallback payload arrived before ready',
+                transient: true,
+              );
+              return;
+            }
+            if (!_events.isClosed) {
+              _events.add(
+                message is Uint8List ? message : Uint8List.fromList(message),
+              );
+            }
+          }
+        },
+        onDone: () {
+          if (!_closed && identical(_fallbackSocket, socket)) {
+            _fail(
+              'relay fallback connection closed',
+              notifyPeer: false,
+              transient: true,
+              unreachable: !_fallbackReady,
+            );
+          }
+        },
+        onError: (Object error, StackTrace stack) {
+          if (!_closed && identical(_fallbackSocket, socket)) {
+            _fail(
+              'relay fallback connection failed: $error',
+              stack: stack,
+              notifyPeer: false,
+              transient: true,
+              unreachable: !_fallbackReady,
+            );
+          }
+        },
+      );
+    } on Object catch (error, stack) {
+      _fail(
+        'relay fallback connect failed: $error',
+        stack: stack,
+        transient: true,
+        unreachable: true,
+      );
+    }
+  }
+
+  static bool _isFallbackBarrierReady(String message) {
+    try {
+      final decoded = jsonDecode(message);
+      return decoded is Map<String, dynamic> && decoded['t'] == 'ready';
+    } on FormatException {
+      return false;
+    }
+  }
 
   /// [unreachable] marks a failure that, while ICE was still connecting,
   /// means no candidate pair worked (see [DirectTransportFailure.noPath]).
@@ -306,14 +508,23 @@ final class DirectSessionTransport implements SessionTransport {
     bool unreachable = false,
   }) {
     if (_closed || _failure != null) return;
+    if (unreachable &&
+        _stage == _connectingStage &&
+        _beginFallback(message)) {
+      return;
+    }
     final failure = _failure = DirectTransportFailure(
       _stage == 'open' ? message : '$message (stage: $_stage)',
       transient: transient,
-      noPath: unreachable && _stage == _connectingStage,
+      noPath:
+          unreachable &&
+          (_stage == _connectingStage || _stage == _fallbackStage),
     );
     _directReady = false;
+    _fallbackReady = false;
     _offerTimer?.cancel();
     _candidateTimer?.cancel();
+    _fallbackTimer?.cancel();
     if (!_payloadReady.isCompleted) {
       _payloadReady.completeError(failure, stack ?? StackTrace.current);
     }
@@ -326,6 +537,11 @@ final class DirectSessionTransport implements SessionTransport {
       _events.addError(failure, stack ?? StackTrace.current);
     }
     unawaited(_peer.close());
+    final socket = _fallbackSocket;
+    _fallbackSocket = null;
+    if (socket != null) {
+      unawaited(socket.close(1000, 'session failed').catchError((_) {}));
+    }
   }
 
   void _relayClosed() {
@@ -334,6 +550,13 @@ final class DirectSessionTransport implements SessionTransport {
       transient: true,
     );
     _directReady = false;
+    _fallbackReady = false;
+    _fallbackTimer?.cancel();
+    final socket = _fallbackSocket;
+    _fallbackSocket = null;
+    if (socket != null) {
+      unawaited(socket.close(1000, 'signaling closed').catchError((_) {}));
+    }
     if (!_payloadReady.isCompleted) _payloadReady.completeError(failure);
     if (!_events.isClosed) unawaited(_events.close());
   }
@@ -344,6 +567,14 @@ final class DirectSessionTransport implements SessionTransport {
       if (decoded is! Map<String, dynamic>) return const _ApplicationControl();
       final type = decoded['t'];
       if (type == 'info') return const _DeviceInfo();
+      if (type == 'fallback_ready') {
+        final path = decoded['path'];
+        final url = decoded['url'];
+        return _FallbackReady(
+          path: path is String ? path : null,
+          url: url is String ? url : null,
+        );
+      }
       if (type is! String || !type.startsWith('direct_')) {
         return const _ApplicationControl();
       }
@@ -360,6 +591,13 @@ final class DirectSessionTransport implements SessionTransport {
 
 final class _DeviceInfo {
   const _DeviceInfo();
+}
+
+final class _FallbackReady {
+  const _FallbackReady({this.path, this.url});
+
+  final String? path;
+  final String? url;
 }
 
 final class _ApplicationControl {

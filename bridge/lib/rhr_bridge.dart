@@ -16,6 +16,7 @@ import 'package:webrtc_dart/webrtc_dart.dart';
 
 import 'direct_signaling.dart';
 import 'direct_webrtc.dart';
+import 'session_link.dart';
 import 'tunnel.dart';
 import 'update_handler.dart';
 
@@ -173,10 +174,25 @@ class RhrBridge {
         _log('connected to relay, vm=$vmUri');
 
         DirectWebRtcPeer? direct;
+        WebSocket? fallbackSocket;
+        StreamSubscription<Object?>? fallbackSub;
         var directReady = false;
+        var fallbackReady = false;
         var directStarted = false;
         var directFailed = false;
         var sessionEnded = false;
+
+        Future<void> closeFallback() async {
+          fallbackReady = false;
+          final sub = fallbackSub;
+          fallbackSub = null;
+          await sub?.cancel();
+          final sock = fallbackSocket;
+          fallbackSocket = null;
+          try {
+            await sock?.close(1000, 'fallback closed');
+          } catch (_) {}
+        }
 
         void failDirect(String reason, {bool notifyPeer = true}) {
           if (!preferDirect || directFailed || sessionEnded) return;
@@ -188,14 +204,26 @@ class RhrBridge {
               ws.sink.add(DirectErrorSignal(reason).encode());
             } catch (_) {}
           }
-          // dart:io only sends 1000 or an application code (3000-4999);
-          // 1011 threw an unhandled error that ended the process.
-          unawaited(ws.sink.close(4004, 'direct WebRTC failed'));
+          // Keep signaling open when direct failed before opening so the host
+          // can negotiate a relay fallback channel on this same session.
+          if (fallbackReady) {
+            unawaited(closeFallback());
+            unawaited(ws.sink.close(4004, 'relay fallback failed'));
+          }
         }
 
         Future<void> sendFrame(Uint8List frame) async {
           if (!preferDirect) {
             ws.sink.add(frame);
+            return;
+          }
+          final fb = fallbackSocket;
+          if (fallbackReady && fb != null) {
+            try {
+              fb.add(frame);
+            } catch (error) {
+              failDirect('relay fallback payload send failed: $error');
+            }
             return;
           }
           final peer = direct;
@@ -319,52 +347,124 @@ class RhrBridge {
           });
         }
 
+        Future<void> startFallback(String? path, String? url) async {
+          final target = resolveFallbackEndpoint(
+            relayUrl,
+            path: path,
+            url: url,
+            role: 'device',
+          );
+          if (target == null) {
+            _log('ignoring invalid fallback endpoint');
+            return;
+          }
+          await closeFallback();
+          directReady = false;
+          final oldPeer = direct;
+          direct = null;
+          if (oldPeer != null) unawaited(oldPeer.close());
+          directFailed = false;
+          try {
+            final sock = await WebSocket.connect(
+              target,
+              compression: CompressionOptions.compressionOff,
+            ).timeout(const Duration(seconds: 15));
+            if (sessionEnded) {
+              await sock.close(1000, 'session ended');
+              return;
+            }
+            sock.pingInterval = const Duration(seconds: 20);
+            fallbackSocket = sock;
+            fallbackSub = sock.listen(
+              (data) {
+                if (data is String) {
+                  if (!fallbackReady && _isFallbackBarrierReady(data)) {
+                    fallbackReady = true;
+                    _log('relay fallback payload path is ready');
+                  }
+                  return;
+                }
+                if (data is List<int>) {
+                  handleFrame(data);
+                }
+              },
+              onDone: () {
+                if (!sessionEnded && identical(fallbackSocket, sock)) {
+                  failDirect('relay fallback closed', notifyPeer: false);
+                }
+              },
+              onError: (Object error) {
+                if (!sessionEnded && identical(fallbackSocket, sock)) {
+                  failDirect('relay fallback error: $error', notifyPeer: false);
+                }
+              },
+            );
+          } catch (error) {
+            failDirect('relay fallback connect failed: $error');
+          }
+        }
+
         await for (final msg in ws.stream) {
           if (msg is String) {
+            final fallback = _parseFallbackReady(msg);
+            if (preferDirect && fallback != null) {
+              unawaited(startFallback(fallback.path, fallback.url));
+              continue;
+            }
             final hello = _helloConnection(msg);
             if (hello != null) announce(answers: hello);
+            final offerPeer = direct;
             if (preferDirect &&
-                direct != null &&
+                offerPeer != null &&
                 !directStarted &&
                 _isHello(msg)) {
               directStarted = true;
-              final peer = direct;
               unawaited(
-                peer
+                offerPeer
                     .startOffer()
                     .then<void>((_) async {
                       try {
-                        await peer.waitUntilOpen(
+                        await offerPeer.waitUntilOpen(
                           timeout: const Duration(seconds: 20),
                         );
-                        if (directFailed || sessionEnded) return;
+                        if (directFailed || sessionEnded || fallbackReady) {
+                          return;
+                        }
                         directReady = true;
                         _log('direct WebRTC/STUN path is ready');
                       } catch (error) {
-                        failDirect('direct WebRTC path unavailable: $error');
+                        if (!fallbackReady) {
+                          failDirect('direct WebRTC path unavailable: $error');
+                        }
                       }
                     })
                     .catchError((error) {
-                      failDirect('direct WebRTC offer failed: $error');
+                      if (!fallbackReady) {
+                        failDirect('direct WebRTC offer failed: $error');
+                      }
                     }),
               );
             }
-            if (direct != null) {
-              final peer = direct;
+            final signalPeer = direct;
+            if (signalPeer != null) {
               try {
                 final signal = DirectSignal.decode(msg);
                 switch (signal) {
                   case DirectDescriptionSignal(:final type):
                     if (type == 'answer') {
                       unawaited(
-                        peer.acceptAnswer(signal).catchError((Object error) {
+                        signalPeer.acceptAnswer(signal).catchError((
+                          Object error,
+                        ) {
                           failDirect('direct WebRTC answer failed: $error');
                         }),
                       );
                     }
                   case DirectCandidateSignal():
                     unawaited(
-                      peer.addCandidate(signal).catchError((Object error) {
+                      signalPeer.addCandidate(signal).catchError((
+                        Object error,
+                      ) {
                         failDirect('direct ICE candidate failed: $error');
                       }),
                     );
@@ -388,6 +488,7 @@ class RhrBridge {
           handleFrame(msg);
         }
         sessionEnded = true;
+        await closeFallback();
         await direct?.close();
         direct = null;
         directReady = false;
@@ -556,5 +657,33 @@ class RhrBridge {
     if (!_isHello(message)) return null;
     final id = (jsonDecode(message) as Map<String, dynamic>)['connectionId'];
     return id is String ? id : null;
+  }
+
+  static ({String? path, String? url})? _parseFallbackReady(String message) {
+    if (!message.contains('"fallback_ready"')) return null;
+    try {
+      final decoded = jsonDecode(message);
+      if (decoded is! Map<String, dynamic> ||
+          decoded['t'] != 'fallback_ready') {
+        return null;
+      }
+      final path = decoded['path'];
+      final url = decoded['url'];
+      return (
+        path: path is String ? path : null,
+        url: url is String ? url : null,
+      );
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static bool _isFallbackBarrierReady(String message) {
+    try {
+      final decoded = jsonDecode(message);
+      return decoded is Map<String, dynamic> && decoded['t'] == 'ready';
+    } on FormatException {
+      return false;
+    }
   }
 }

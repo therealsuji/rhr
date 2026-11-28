@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:rhr_bridge/direct_signaling.dart';
@@ -9,6 +10,9 @@ import 'package:rhr_cli/relay_race.dart';
 import 'package:test/test.dart';
 
 final class _FakeControlTransport implements RelayControlTransport {
+  _FakeControlTransport({this.relayUrl = 'fake'});
+
+  final String relayUrl;
   final controller = StreamController<String>();
   final sent = <String>[];
   void Function(String message)? onSend;
@@ -17,7 +21,7 @@ final class _FakeControlTransport implements RelayControlTransport {
   Stream<String> get controlStream => controller.stream;
 
   @override
-  Future<String> get selectedRelay async => 'fake';
+  Future<String> get selectedRelay async => relayUrl;
 
   @override
   String? get closeReason => null;
@@ -274,6 +278,100 @@ void main() {
         ),
       );
 
+      await subscription.cancel();
+      await transport.close();
+      await device.close();
+    },
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
+
+  test(
+    'falls back to dedicated binary WebSocket when direct ICE cannot connect',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      WebSocket? fallbackHost;
+      final hostJoined = Completer<void>();
+      final receivedOnFallback = <Uint8List>[];
+      server.listen((request) async {
+        if (request.uri.path == '/f/fb-testtoken/host') {
+          final ws = await WebSocketTransformer.upgrade(
+            request,
+            compression: CompressionOptions.compressionOff,
+          );
+          fallbackHost = ws;
+          ws.listen((msg) {
+            if (msg is List<int>) {
+              final bytes = Uint8List.fromList(msg);
+              receivedOnFallback.add(bytes);
+              // Echo back a reply frame from the "phone".
+              ws.add(Uint8List.fromList([3, 0, 0, 0, 1, 0, 0, 0, 4]));
+            }
+          });
+          ws.add(jsonEncode({'t': 'ready'}));
+          if (!hostJoined.isCompleted) hostJoined.complete();
+        } else {
+          request.response.statusCode = HttpStatus.notFound;
+          await request.response.close();
+        }
+      });
+
+      final relay = _FakeControlTransport(
+        relayUrl: 'ws://127.0.0.1:${server.port}',
+      );
+      final transport = DirectSessionTransport(
+        relay,
+        connectionTimeout: const Duration(milliseconds: 500),
+        fallbackTimeout: const Duration(seconds: 5),
+      );
+      final frames = <Uint8List>[];
+      final frameArrived = Completer<Uint8List>();
+      final subscription = transport.stream.listen((event) {
+        if (event is Uint8List) {
+          frames.add(event);
+          if (!frameArrived.isCompleted) frameArrived.complete(event);
+        }
+      });
+
+      // Drop all ICE candidates so direct WebRTC fails with noPath.
+      final device = DirectWebRtcPeer.localOnly(
+        onSignal: (signal) {
+          if (signal is DirectCandidateSignal) return;
+          relay.controller.add(signal.encode());
+        },
+      );
+      relay.onSend = (message) {
+        final decoded = jsonDecode(message) as Map<String, dynamic>;
+        if (decoded['t'] == 'fallback_request') {
+          relay.controller.add(
+            jsonEncode({'t': 'fallback_ready', 'path': '/f/fb-testtoken'}),
+          );
+          return;
+        }
+        if ((decoded['t'] as String?)?.startsWith('direct_') == true) {
+          final signal = DirectSignal.decode(decoded);
+          if (signal is DirectDescriptionSignal && signal.type == 'answer') {
+            unawaited(device.acceptAnswer(signal));
+          }
+        }
+      };
+
+      await device.startOffer();
+      relay.controller.add(const DirectEndSignal().encode());
+
+      await transport.payloadReady.timeout(const Duration(seconds: 10));
+      await hostJoined.future.timeout(const Duration(seconds: 5));
+
+      final payload = Uint8List.fromList([1, 0, 0, 0, 1, 9, 8, 7, 6]);
+      await transport.sendPayload(payload);
+      final reply = await frameArrived.future.timeout(
+        const Duration(seconds: 5),
+      );
+      expect(receivedOnFallback, [payload]);
+      expect(reply, Uint8List.fromList([3, 0, 0, 0, 1, 0, 0, 0, 4]));
+
+      await fallbackHost?.close();
       await subscription.cancel();
       await transport.close();
       await device.close();

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -39,6 +40,9 @@ final class LocalRelay {
   WebSocket? _device;
   WebSocket? _host;
   String? _lastDeviceInfo;
+  String? _fallbackToken;
+  WebSocket? _fallbackDevice;
+  WebSocket? _fallbackHost;
   final _subscriptions = <WebSocket, StreamSubscription<Object?>>{};
 
   int get activeSubscriptionCount => _subscriptions.length;
@@ -129,6 +133,19 @@ final class LocalRelay {
         return;
       }
       final segments = request.uri.pathSegments;
+      if (segments.length == 3 &&
+          segments[0] == 'f' &&
+          _fallbackToken != null &&
+          segments[1] == _fallbackToken &&
+          (segments[2] == 'device' || segments[2] == 'host') &&
+          WebSocketTransformer.isUpgradeRequest(request)) {
+        final socket = await WebSocketTransformer.upgrade(
+          request,
+          compression: CompressionOptions.compressionOff,
+        );
+        _attachFallback(segments[2], socket);
+        return;
+      }
       if (segments.length != 3 ||
           segments[0] != 's' ||
           segments[1] != sessionCode ||
@@ -196,7 +213,22 @@ final class LocalRelay {
   void _attachHost(WebSocket socket) {
     _host = socket;
     _subscriptions[socket] = socket.listen(
-      (message) => _safeAdd(_device, message),
+      (message) {
+        if (message is String && _isFallbackRequest(message)) {
+          final token =
+              'fb-${base64UrlEncode(List<int>.generate(16, (_) => Random.secure().nextInt(256))).replaceAll('=', '')}';
+          _fallbackToken = token;
+          _fallbackDevice?.close(1000, 'replaced by new fallback');
+          _fallbackHost?.close(1000, 'replaced by new fallback');
+          _fallbackDevice = null;
+          _fallbackHost = null;
+          final ready = jsonEncode({'t': 'fallback_ready', 'path': '/f/$token'});
+          _safeAdd(_host, ready);
+          _safeAdd(_device, ready);
+          return;
+        }
+        _safeAdd(_device, message);
+      },
       onDone: () {
         _subscriptions.remove(socket);
         if (identical(_host, socket)) _host = null;
@@ -208,6 +240,54 @@ final class LocalRelay {
     );
     final info = _lastDeviceInfo;
     if (info != null) _safeAdd(socket, info);
+  }
+
+  void _attachFallback(String role, WebSocket socket) {
+    if (role == 'device') {
+      _fallbackDevice?.close(1000, 'replaced by new connection');
+      _fallbackDevice = socket;
+    } else {
+      _fallbackHost?.close(1000, 'replaced by new connection');
+      _fallbackHost = socket;
+    }
+    _subscriptions[socket] = socket.listen(
+      (message) => _safeAdd(role == 'device' ? _fallbackHost : _fallbackDevice, message),
+      onDone: () {
+        _subscriptions.remove(socket);
+        _fallbackClosed(role, socket);
+      },
+      onError: (_) {
+        _subscriptions.remove(socket);
+        _fallbackClosed(role, socket);
+      },
+    );
+    if (_fallbackDevice != null && _fallbackHost != null) {
+      const ready = '{"t":"ready"}';
+      _safeAdd(_fallbackDevice, ready);
+      _safeAdd(_fallbackHost, ready);
+    }
+  }
+
+  void _fallbackClosed(String role, WebSocket socket) {
+    if (role == 'device' && identical(_fallbackDevice, socket)) {
+      _fallbackDevice = null;
+      _fallbackHost?.close(4000, 'fallback peer disconnected');
+      _fallbackHost = null;
+    } else if (role == 'host' && identical(_fallbackHost, socket)) {
+      _fallbackHost = null;
+      _fallbackDevice?.close(4000, 'fallback peer disconnected');
+      _fallbackDevice = null;
+    }
+  }
+
+  static bool _isFallbackRequest(String message) {
+    try {
+      final decoded = jsonDecode(message);
+      return decoded is Map<String, dynamic> &&
+          decoded['t'] == 'fallback_request';
+    } on FormatException {
+      return false;
+    }
   }
 
   void _deviceClosed(WebSocket socket) {
@@ -234,6 +314,8 @@ final class LocalRelay {
     _subscriptions.clear();
     await _device?.close(1001, 'local relay stopped');
     await _host?.close(1001, 'local relay stopped');
+    await _fallbackDevice?.close(1001, 'local relay stopped');
+    await _fallbackHost?.close(1001, 'local relay stopped');
     await _lanServer.close(force: true);
     await _loopbackServer.close(force: true);
   }

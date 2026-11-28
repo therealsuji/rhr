@@ -52,6 +52,38 @@ internal object RelayDial {
 			.build()
 	}
 
+	private val fallbackPathPattern = Regex("""^/f/[A-Za-z0-9._-]+$""")
+
+	/**
+	 * Resolves a `fallback_ready` endpoint (`path` or `url`) against [activeRelay]
+	 * and appends `/[role]`. Returns null if malformed, insecure, or outside the
+	 * active relay's host/subdomain.
+	 */
+	fun resolveFallback(
+		activeRelay: String,
+		path: String?,
+		url: String?,
+		role: String,
+	): String? {
+		if (role != "device" && role != "host") return null
+		if (!allowed(activeRelay)) return null
+		val base = Uri.parse(activeRelay)
+		val baseHost = base.host?.lowercase() ?: return null
+		if (!url.isNullOrEmpty()) {
+			if (!allowed(url)) return null
+			val candidate = Uri.parse(url)
+			val host = candidate.host?.lowercase() ?: return null
+			if (host != baseHost && !host.endsWith(".$baseHost")) return null
+			val candidatePath = candidate.path ?: return null
+			if (!fallbackPathPattern.matches(candidatePath)) return null
+			return "${url.trimEnd('/')}/$role"
+		}
+		if (!path.isNullOrEmpty() && fallbackPathPattern.matches(path)) {
+			return "${activeRelay.trimEnd('/')}$path/$role"
+		}
+		return null
+	}
+
 	/**
 	 * The upgrade request for [code] on [relay].
 	 *

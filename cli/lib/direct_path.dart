@@ -17,6 +17,9 @@ String? describeDirectPath(Map<String, dynamic> message) {
       remote is! String) {
     return null;
   }
+  if (family == 'relay' || local == 'relay' && remote == 'relay') {
+    return 'relayed path: phone on $network, ${protocol.toUpperCase()} relay';
+  }
   final ip = switch (family) {
     'ipv4' => 'IPv4',
     'ipv6' => 'IPv6',

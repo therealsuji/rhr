@@ -497,6 +497,10 @@ class RhrSessionService : Service() {
 	// relay WebSocket in the foreground service, never in the guest Flutter
 	// engine, so hot restart cannot destroy the peer connection.
 	private var directTransport: RhrDirectTransport? = null
+	// Dedicated binary-WS fallback socket opened only when direct WebRTC fails
+	// (e.g. symmetric cellular CGNAT). Kept separate from signaling `ws`.
+	@Volatile private var fallbackWs: WebSocket? = null
+	@Volatile private var fallbackReady = false
 	private var preferDirect = false
 	@Volatile private var directFailureReported = false
 	// Over-the-wire APK-update receiver, provided by the HOST app (the
@@ -670,6 +674,7 @@ class RhrSessionService : Service() {
 					ws?.close(1000, "session replaced")
 					directTransport?.close()
 					directTransport = null
+					closeFallbackTransport()
 					reconnectThread?.interrupt()
 					stopped.set(false)
 					relayUrls = requestedRelays
@@ -730,6 +735,7 @@ class RhrSessionService : Service() {
 				// any APK transfer or install prompt still open.
 				directTransport?.close()
 				directTransport = null
+				closeFallbackTransport()
 				cleanupChannels()
 				updater?.cancel("this phone was paused")
 				// The progress was theirs, and a phase outranks the status on
@@ -783,6 +789,7 @@ class RhrSessionService : Service() {
 				ws?.close(1000, "stopped")
 				directTransport?.close()
 				directTransport = null
+				closeFallbackTransport()
 				// Wake the reconnect thread NOW so it sees `stopped` and exits,
 				// instead of sleeping up to 20s in its keepalive wait and
 				// re-dialing in the meantime (the "still retrying after
@@ -816,6 +823,7 @@ class RhrSessionService : Service() {
 		ws?.close(1000, "service destroyed")
 		directTransport?.close()
 		directTransport = null
+		closeFallbackTransport()
 		devfsObserver?.stopWatching()
 		updateListeners.remove(refreshScreenHold)
 		updateListeners.remove(refreshGlow)
@@ -1172,6 +1180,7 @@ class RhrSessionService : Service() {
 	private fun startDirectTransport(webSocket: WebSocket) {
 		// A paused phone opens no tunnel, whoever asks.
 		if (paused) return
+		closeFallbackTransport()
 		directTransport?.close()
 		directTransport = RhrDirectTransport(
 			this,
@@ -1192,6 +1201,98 @@ class RhrSessionService : Service() {
 			},
 		)
 		directTransport?.startOffer()
+	}
+
+	private fun closeFallbackTransport() {
+		fallbackReady = false
+		val old = fallbackWs
+		fallbackWs = null
+		old?.close(1000, "fallback closed")
+	}
+
+	/**
+	 * Opens the dedicated binary-WS fallback channel minted by the relay after
+	 * direct WebRTC failed (e.g. symmetric cellular CGNAT). Carries no account
+	 * or installation secret — only the ephemeral signed `/f/<token>` path.
+	 */
+	private fun startFallbackTransport(
+		signalingWs: WebSocket,
+		path: String?,
+		url: String?,
+	) {
+		if (paused || stopped.get()) return
+		val targetUrl = RelayDial.resolveFallback(
+			activeRelay = activeRelayUrl,
+			path = path,
+			url = url,
+			role = "device",
+		)
+		if (targetUrl == null) {
+			Log.w(TAG, "[$logTag] refused invalid fallback endpoint")
+			return
+		}
+		val generation = sessionGeneration
+		directTransport?.close()
+		directTransport = null
+		closeFallbackTransport()
+		directFailureReported = false
+		cleanupChannels()
+		Log.i(TAG, "[$logTag] opening relay fallback transport")
+		val req = okhttp3.Request.Builder().url(targetUrl).build()
+		val socket = RelayDial.client(client, targetUrl, relayPin)
+			.newWebSocket(req, object : WebSocketListener() {
+				override fun onMessage(webSocket: WebSocket, text: String) {
+					if (generation != sessionGeneration || fallbackWs !== webSocket) return
+					val parsed = try { JSONObject(text) } catch (_: Exception) { null }
+					if (!fallbackReady && parsed?.optString("t") == "ready") {
+						fallbackReady = true
+						lastHostActivity = System.currentTimeMillis()
+						if (!stopped.get() && !hostLeft && !paused) status = "connected"
+						Log.i(TAG, "[$logTag] relay fallback payload path ready")
+						signalingWs.send(
+							JSONObject()
+								.put("t", "path")
+								.put("network", RhrDirectTransport.activeNetwork(this@RhrSessionService))
+								.put("family", "relay")
+								.put("protocol", "wss")
+								.put("local", "relay")
+								.put("remote", "relay")
+								.toString(),
+						)
+					}
+				}
+
+				override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+					if (generation != sessionGeneration || fallbackWs !== webSocket) return
+					if (paused) return
+					lastHostActivity = System.currentTimeMillis()
+					if (status != "connected") status = "connected"
+					handleFrame(bytes.toByteArray())
+				}
+
+				override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+					if (generation != sessionGeneration || fallbackWs !== webSocket) return
+					Log.w(TAG, "[$logTag] relay fallback failed: ${t.javaClass.simpleName}: ${t.message}")
+					fallbackReady = false
+					fallbackWs = null
+					cleanupChannels()
+					failDirectSession(signalingWs, "relay fallback failed", notifyPeer = false)
+				}
+
+				override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+					if (generation != sessionGeneration || fallbackWs !== webSocket) return
+					Log.w(TAG, "[$logTag] relay fallback closed: code=$code reason=\"$reason\"")
+					fallbackReady = false
+					fallbackWs = null
+					cleanupChannels()
+					failDirectSession(signalingWs, "relay fallback closed", notifyPeer = false)
+				}
+			})
+		if (generation == sessionGeneration && !stopped.get() && !paused) {
+			fallbackWs = socket
+		} else {
+			socket.close(1000, "session replaced")
+		}
 	}
 
 	private fun failDirectSession(
@@ -1281,6 +1382,15 @@ class RhrSessionService : Service() {
 						// dropping every message keeps the socket alive.
 						if (paused) return
 						lastHostActivity = System.currentTimeMillis()
+						if (text.contains("\"t\":\"fallback_ready\"") || text.contains("\"t\": \"fallback_ready\"")) {
+							val fallbackMessage = try { JSONObject(text) } catch (_: Exception) { null }
+							if (preferDirect && fallbackMessage?.optString("t") == "fallback_ready") {
+								val path = fallbackMessage.optString("path", "").ifEmpty { null }
+								val url = fallbackMessage.optString("url", "").ifEmpty { null }
+								startFallbackTransport(webSocket, path = path, url = url)
+								return
+							}
+						}
 						if (text.contains("\"t\":\"direct_") || text.contains("\"t\": \"direct_")) {
 							val directMessage = try { JSONObject(text) } catch (_: Exception) { null }
 							if (directMessage?.optString("t") == "direct_error") {
@@ -1371,6 +1481,7 @@ class RhrSessionService : Service() {
 							// inherits its failure). Drop it now.
 							directTransport?.close()
 							directTransport = null
+							closeFallbackTransport()
 							directFailureReported = false
 							resumeOwnVm()
 							// The coding agent left with it.
@@ -1490,6 +1601,7 @@ class RhrSessionService : Service() {
 						setProgress("", 0, 0)
 						directTransport?.close()
 						directTransport = null
+						closeFallbackTransport()
 						synchronized(closed) { closed.notifyAll() }
 					}
 
@@ -1507,6 +1619,7 @@ class RhrSessionService : Service() {
 						setProgress("", 0, 0)
 						directTransport?.close()
 						directTransport = null
+						closeFallbackTransport()
 						synchronized(closed) { closed.notifyAll() }
 					}
 				})
@@ -1526,6 +1639,7 @@ class RhrSessionService : Service() {
 				cleanupChannels()
 				directTransport?.close()
 				directTransport = null
+				closeFallbackTransport()
 				if (stopped.get() || generation != sessionGeneration) break
 				if (wasConnected.get()) {
 					backoffMs = 1000L
@@ -1577,7 +1691,7 @@ class RhrSessionService : Service() {
 					// pick up where they left off. Past this outer deadline that
 					// patience becomes a hole: nobody is watching, and the relay
 					// cannot close a WebRTC channel it was never part of.
-					if (directTransport != null && sinceHost > DIRECT_AUTHORIZATION_MS) {
+					if ((directTransport != null || fallbackWs != null) && sinceHost > DIRECT_AUTHORIZATION_MS) {
 						Log.w(
 							TAG,
 							"[$logTag] no host for ${sinceHost / 1000}s — " +
@@ -1626,6 +1740,7 @@ class RhrSessionService : Service() {
 	private fun closeDirectForExpiry() {
 		directTransport?.close()
 		directTransport = null
+		closeFallbackTransport()
 		resumeOwnVm()
 		setProgress("", 0, 0)
 		if (status in HOST_PRESENT_STATES) status = "waiting_host"
@@ -1635,14 +1750,22 @@ class RhrSessionService : Service() {
 
 	private fun sendBinaryFrame(frame: ByteArray): Boolean {
 		if (preferDirect) {
+			val fallback = fallbackWs
+			if (fallback != null && fallbackReady) {
+				val sent = fallback.send(frame.toByteString())
+				if (!sent) {
+					ws?.let { failDirectSession(it, "relay fallback rejected a payload", notifyPeer = false) }
+				}
+				return sent
+			}
 			val direct = directTransport
 			// A host holds every channel until the peer is open, so nothing
 			// before then is this host's: it is a channel of the connection a
 			// reconnect just replaced, still draining. Dropping it keeps that
 			// leftover from failing the new session, and payloads still never
-			// ride the relay.
+			// ride the signaling socket.
 			if (direct == null || !direct.isOpen()) {
-				Log.i(TAG, "[$logTag] dropped a leftover tunnel frame; WebRTC is not open")
+				Log.i(TAG, "[$logTag] dropped a leftover tunnel frame; payload transport is not open")
 				return false
 			}
 			// A rejected send fails the transport, and its onFailure the session.

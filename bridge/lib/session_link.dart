@@ -41,6 +41,37 @@ bool isAllowedRelay(Uri relay) {
   };
 }
 
+final _fallbackPathPattern = RegExp(r'^/f/[A-Za-z0-9._-]+$');
+
+/// Resolves a `fallback_ready` payload (`path` or `url`) against [baseRelayUrl]
+/// and appends `/[role]` (`host` or `device`). Returns null if the endpoint is
+/// malformed, insecure, or outside the active relay's host/subdomain.
+String? resolveFallbackEndpoint(
+  String baseRelayUrl, {
+  String? path,
+  String? url,
+  required String role,
+}) {
+  if (role != 'host' && role != 'device') return null;
+  final base = Uri.tryParse(baseRelayUrl);
+  if (base == null || !isAllowedRelay(base)) return null;
+  if (url != null && url.isNotEmpty) {
+    final candidate = Uri.tryParse(url);
+    if (candidate == null || !isAllowedRelay(candidate)) return null;
+    final baseHost = base.host.toLowerCase();
+    final host = candidate.host.toLowerCase();
+    if (host != baseHost && !host.endsWith('.$baseHost')) return null;
+    if (!_fallbackPathPattern.hasMatch(candidate.path)) return null;
+    final clean = url.replaceFirst(RegExp(r'/+$'), '');
+    return '$clean/$role';
+  }
+  if (path != null && _fallbackPathPattern.hasMatch(path)) {
+    final cleanBase = baseRelayUrl.replaceFirst(RegExp(r'/+$'), '');
+    return '$cleanBase$path/$role';
+  }
+  return null;
+}
+
 SessionConnection parseSessionConnectionLink(String raw) {
   var uri = Uri.parse(raw);
   if (uri.scheme == 'https' &&

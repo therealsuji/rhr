@@ -670,6 +670,7 @@ Future<void> main(List<String> args) async {
           : await ensureHostDaemon(code, relay: relay);
       final result = await _runSession(
         relays: [daemon?.relay ?? relay],
+        fallbackBaseUrl: daemon != null ? relay : null,
         relayHeaders: daemon?.headers ?? const {},
         code: code,
         project: project,
@@ -939,6 +940,7 @@ Future<int?> _runSession({
   RunProgress? runProgress,
   void Function()? onReady,
   Map<String, String> relayHeaders = const {},
+  String? fallbackBaseUrl,
 }) async {
   final compatibility = readProjectCompatibilityProfile(project);
   String? assetStoreId;
@@ -967,7 +969,7 @@ Future<int?> _runSession({
     return null;
   }
   final SessionTransport transport = preferDirect
-      ? DirectSessionTransport(relayTransport)
+      ? DirectSessionTransport(relayTransport, fallbackBaseUrl: fallbackBaseUrl)
       : relayTransport;
   // Ctrl-C is how most sessions actually end, and an interrupted process that
   // says nothing holds the device for the rest of its grace period — so the
@@ -2913,6 +2915,7 @@ Future<int> _runAttachProductFlow({
             : null;
         final result = await _runSession(
           relays: daemon == null ? devRelays : [daemon.relay],
+          fallbackBaseUrl: daemon == null ? null : phoneRelays.single,
           relayHeaders: daemon?.headers ?? const {},
           code: sessionCode,
           project: project,
@@ -3651,13 +3654,9 @@ DevFsBases _devFsBasesFor(String project) => _devFsBasesByProject.putIfAbsent(
   () => DevFsBases(Directory('$project/.dart_tool/rhr/devfs-bases')),
 );
 
-/// Why RHR stops when the phone and this computer never open a direct route.
-/// RHR carries app data only directly, never through its relay, so the fix
-/// is a different network, not another retry.
+/// Why RHR stops when neither a direct route nor a relay fallback opens.
 const _noDirectPath =
-    '[rhr] The phone and this computer cannot connect directly on their '
-    'current networks. They found each other through the relay, but no direct '
-    'route opened in ${ReconnectBackoff.noPathLimit} attempts. RHR sends app '
-    'data only over a direct connection. Try another network for this '
-    'computer or the phone (a phone hotspot often works), or turn off a VPN, '
+    '[rhr] The phone and this computer could not open a direct connection or '
+    'a relay fallback in ${ReconnectBackoff.noPathLimit} attempts. Make sure '
+    'both the RHR player and relay are up to date, or try another network, '
     'then run rhr again.';

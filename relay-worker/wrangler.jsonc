@@ -43,7 +43,11 @@
 	],
 	// Secrets, set with `wrangler secret put` (and in .dev.vars for
 	// `wrangler dev`):
-	//   TICKET_KEY      signs rendezvous tickets; 32+ random bytes.
+	//   TICKET_KEY      signs rendezvous tickets (and fallback tokens by default); 32+ random bytes.
 	//   WORKOS_API_KEY  reads a developer's verified email from WorkOS.
+	// Optional fallback overrides:
+	//   FALLBACK_RELAY_URL  external binary-WS relay origin (e.g. wss://fallback.getrhr.dev).
+	//   FALLBACK_SHARDS     number of dedicated fallback Durable Object shards (default: 1).
+	//   FALLBACK_KEY        separate HMAC key for fallback tokens (defaults to TICKET_KEY).
 	"observability": { "enabled": false }
 }

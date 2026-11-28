@@ -59,6 +59,7 @@ import {
 	ticketOpens,
 } from "./accounts";
 import { connectionPage } from "./connect-page";
+import { decodeBase64Url } from "./verify_token";
 
 export interface Env extends AccountsEnv {
 	SESSIONS: DurableObjectNamespace;
@@ -66,6 +67,16 @@ export interface Env extends AccountsEnv {
 	CONNECT_LIMIT: RateLimit;
 	/** Account and device HTTP calls, per client address. */
 	ACCOUNT_LIMIT: RateLimit;
+	/**
+	 * Optional external binary-WS relay origin (e.g. a dedicated VPS running
+	 * `relay/bin/relay.dart` with `RHR_ALLOW_BINARY_PAYLOADS=1`). When unset,
+	 * fallback sessions land on a dedicated Durable Object shard on this Worker.
+	 */
+	FALLBACK_RELAY_URL?: string;
+	/** Number of dedicated fallback DO shards (defaults to 1). */
+	FALLBACK_SHARDS?: string;
+	/** Optional HMAC key for fallback tokens; defaults to TICKET_KEY. */
+	FALLBACK_KEY?: string;
 }
 
 // This deployment's own WorkOS environment. The /login redirect forwards only
@@ -87,13 +98,111 @@ const TICKET_HEADER = "x-rhr-ticket";
 /** Header carrying a phone's installation secret, on its rendezvous only. */
 const SECRET_HEADER = "x-rhr-installation-secret";
 
-/** The single relay object's name. Every session shares it. */
+/** The single relay object's name. Every signaling session shares it. */
 const RELAY_OBJECT = "relay";
+/** Dedicated Durable Object prefix for binary fallback sessions, separate from signaling. */
+const FALLBACK_OBJECT_PREFIX = "fallback-";
+/** How long a minted fallback token remains valid to open its sockets. */
+const FALLBACK_TOKEN_TTL_MS = 5 * 60 * 1000;
+/** Largest binary frame accepted on a fallback socket (tunnel reads are ≤ 64 KiB). */
+const MAX_FALLBACK_BINARY_BYTES = 1024 * 1024;
+/** Shape of an unsigned local-dev fallback token (when no HMAC key is configured). */
+const UNSIGNED_FALLBACK_TOKEN = /^fb-[A-Za-z0-9_-]{22}$/;
 // A cached device info older than this is assumed stale (the device socket
 // died without a close event, e.g. eviction).
 const INFO_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_CONTROL_MESSAGE_BYTES = 64 * 1024;
 const textEncoder = new TextEncoder();
+
+const base64Url = (bytes: Uint8Array) =>
+	btoa(String.fromCharCode(...bytes))
+		.replaceAll("+", "-")
+		.replaceAll("/", "_")
+		.replaceAll("=", "");
+
+const fallbackHmacKey = (secret: string) =>
+	crypto.subtle.importKey(
+		"raw",
+		textEncoder.encode(secret),
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign", "verify"],
+	);
+
+const fallbackSecretOf = (env: Env): string | null =>
+	env.FALLBACK_KEY || env.TICKET_KEY || null;
+
+/**
+ * Mints a short-lived bearer token for a single binary fallback pair.
+ * Signed with HMAC-SHA256 when a secret is configured so strangers cannot
+ * open arbitrary `/f/` channels without first being admitted on `/s/`.
+ */
+async function mintFallbackToken(env: Env): Promise<string> {
+	const id = base64Url(crypto.getRandomValues(new Uint8Array(16)));
+	const secret = fallbackSecretOf(env);
+	if (!secret) return `fb-${id}`;
+	const payload = base64Url(
+		textEncoder.encode(
+			JSON.stringify({
+				s: id,
+				e: Date.now() + FALLBACK_TOKEN_TTL_MS,
+			}),
+		),
+	);
+	const signature = await crypto.subtle.sign(
+		"HMAC",
+		await fallbackHmacKey(secret),
+		textEncoder.encode(payload),
+	);
+	return `fb-${payload}.${base64Url(new Uint8Array(signature))}`;
+}
+
+/** Verifies a `/f/<token>` token before routing to a fallback DO shard. */
+async function verifyFallbackToken(env: Env, token: string): Promise<boolean> {
+	const secret = fallbackSecretOf(env);
+	if (!secret) return UNSIGNED_FALLBACK_TOKEN.test(token);
+	if (!token.startsWith("fb-")) return false;
+	const body = token.slice(3);
+	const [payload, signaturePart, ...rest] = body.split(".");
+	if (!payload || !signaturePart || rest.length > 0) return false;
+	const signature = decodeBase64Url(signaturePart);
+	if (!signature) return false;
+	const valid = await crypto.subtle.verify(
+		"HMAC",
+		await fallbackHmacKey(secret),
+		signature as BufferSource,
+		textEncoder.encode(payload) as BufferSource,
+	);
+	if (!valid) return false;
+	const bytes = decodeBase64Url(payload);
+	if (!bytes) return false;
+	try {
+		const claims = JSON.parse(new TextDecoder().decode(bytes)) as {
+			s?: unknown;
+			e?: unknown;
+		};
+		return (
+			typeof claims.s === "string" &&
+			typeof claims.e === "number" &&
+			Date.now() < claims.e
+		);
+	} catch {
+		return false;
+	}
+}
+
+/** Deterministic shard name for a fallback token across `FALLBACK_SHARDS`. */
+function fallbackShardName(env: Env, token: string): string {
+	const parsed = Number.parseInt(env.FALLBACK_SHARDS ?? "1", 10);
+	const shards = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+	if (shards === 1) return `${FALLBACK_OBJECT_PREFIX}0`;
+	let hash = 2166136261;
+	for (let i = 0; i < token.length; i++) {
+		hash ^= token.charCodeAt(i);
+		hash = Math.imul(hash, 16777619);
+	}
+	return `${FALLBACK_OBJECT_PREFIX}${(hash >>> 0) % shards}`;
+}
 
 // Per-connection diagnostics, keyed off the socket via a serialized tag so it
 // survives hibernation restarts. Lets us attribute a drop to a close code /
@@ -177,19 +286,27 @@ interface Claim {
 const CLAIM_HEADER = "x-rhr-claim";
 
 export class RelaySession implements DurableObject {
-	constructor(private ctx: DurableObjectState) {}
+	constructor(
+		private ctx: DurableObjectState,
+		private env: Env,
+	) {}
 
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
-		// Session code = the DO name = the path segment before the role.
-		// /s/<code>/<role>
+		// Session code or fallback token = the path segment before the role.
+		// /s/<code>/<role>  or  /f/<token>/<role>
 		const parts = url.pathname.split("/").filter(Boolean);
+		const kind = parts[0];
 		const role = parts.at(-1) as Role;
 		const code = parts.at(-2) as string;
 
 		if (request.headers.get("Upgrade") !== "websocket") {
 			console.log(`[rhr] ${role} NON-WS request → 426`);
 			return new Response("expected websocket", { status: 426 });
+		}
+
+		if (kind === "f") {
+			return this.acceptFallback(code, role);
 		}
 
 		const before = {
@@ -344,8 +461,54 @@ export class RelaySession implements DurableObject {
 		};
 	}
 
+	/**
+	 * Accepts one end of a dedicated binary-WS fallback pair (`/f/<token>/<role>`).
+	 *
+	 * Lives on its own DO shard (`fallback-N`), writes nothing to DO storage, and
+	 * signals `{"t":"ready"}` to both peers once both ends are attached so no
+	 * binary frame can race the other peer's handshake.
+	 */
+	private acceptFallback(token: string, role: Role): Response {
+		const tag = `f:${token}|${role}`;
+		for (const ws of this.ctx.getWebSockets(tag)) {
+			ws.close(1000, "replaced by new connection");
+		}
+		const pair = new WebSocketPair();
+		const meta: ConnMeta = {
+			role,
+			connectedAt: Date.now(),
+			msgs: 0,
+			bytes: 0,
+			generation: 1,
+		};
+		this.ctx.acceptWebSocket(pair[1], [tag, JSON.stringify(meta)]);
+		const peer: Role = role === "device" ? "host" : "device";
+		const peers = this.ctx.getWebSockets(`f:${token}|${peer}`);
+		if (peers.length > 0) {
+			const ready = JSON.stringify({ t: "ready" });
+			try {
+				pair[1].send(ready);
+			} catch {
+				// Closed before ready.
+			}
+			for (const other of peers) {
+				try {
+					other.send(ready);
+				} catch {
+					// Peer already gone.
+				}
+			}
+		}
+		console.log(`[rhr] fallback ${role} CONNECTED peers=${peers.length}`);
+		return new Response(null, { status: 101, webSocket: pair[0] });
+	}
+
 	async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
-		const { code, role } = this.sessionOf(ws);
+		const { kind, code, role } = this.socketIdentity(ws);
+		if (kind === "f") {
+			this.handleFallbackMessage(ws, code, role, message);
+			return;
+		}
 		if (typeof message !== "string") {
 			console.warn(
 				`[rhr] ${role} rejected binary payload (${message.byteLength} bytes)`,
@@ -399,6 +562,33 @@ export class RelaySession implements DurableObject {
 			}
 			return;
 		}
+		// Direct WebRTC failed (e.g. symmetric cellular CGNAT): mint a dedicated
+		// binary-WS fallback channel and hand it to both authenticated peers.
+		if (role === "host" && type === "fallback_request") {
+			const token = await mintFallbackToken(this.env);
+			const external = this.env.FALLBACK_RELAY_URL?.replace(/\/+$/, "");
+			const ready = JSON.stringify(
+				external
+					? { t: "fallback_ready", url: `${external}/f/${token}` }
+					: { t: "fallback_ready", path: `/f/${token}` },
+			);
+			try {
+				ws.send(ready);
+			} catch {
+				// Host closed while minting.
+			}
+			for (const device of this.ctx.getWebSockets(socketTag(code, "device"))) {
+				try {
+					device.send(ready);
+				} catch {
+					// Device closed while minting.
+				}
+			}
+			console.log(
+				`[rhr] fallback minted (${external ? "external" : "worker-do"})`,
+			);
+			return;
+		}
 		// Cache ONLY the device's info announcement for late-host replay. Pings
 		// and other control text must NOT overwrite it (they used to, clobbering
 		// the cached VM URI with "{"t":"ping"}").
@@ -440,13 +630,53 @@ export class RelaySession implements DurableObject {
 		await this.onSocketGone(ws);
 	}
 
+	private handleFallbackMessage(
+		ws: WebSocket,
+		token: string,
+		role: Role,
+		message: string | ArrayBuffer,
+	) {
+		const size =
+			typeof message === "string"
+				? textEncoder.encode(message).byteLength
+				: message.byteLength;
+		const limit =
+			typeof message === "string"
+				? MAX_CONTROL_MESSAGE_BYTES
+				: MAX_FALLBACK_BINARY_BYTES;
+		if (size > limit) {
+			ws.close(4003, "fallback message too large");
+			return;
+		}
+		const peer: Role = role === "device" ? "host" : "device";
+		for (const other of this.ctx.getWebSockets(`f:${token}|${peer}`)) {
+			try {
+				other.send(message);
+			} catch {
+				// Peer died between lookup and send; its close event cleans up.
+			}
+		}
+	}
+
 	private async onSocketGone(ws: WebSocket) {
-		if (this.roleOf(ws) === "host") {
+		const { kind, code, role } = this.socketIdentity(ws);
+		if (kind === "f") {
+			const peer: Role = role === "device" ? "host" : "device";
+			for (const other of this.ctx.getWebSockets(`f:${code}|${peer}`)) {
+				try {
+					other.close(1001, "fallback peer disconnected");
+				} catch {
+					// Already gone.
+				}
+			}
+			return;
+		}
+		if (role === "host") {
 			await this.onHostGone(ws);
 		} else {
 			await this.onDeviceGone(ws);
 		}
-		await this.forgetIfIdle(this.sessionOf(ws).code, ws);
+		await this.forgetIfIdle(code, ws);
 	}
 
 	/**
@@ -582,14 +812,25 @@ export class RelaySession implements DurableObject {
 		);
 	}
 
-	/** Session and role, recovered from the tag fixed at acceptWebSocket. */
-	private sessionOf(ws: WebSocket): { code: string; role: Role } {
-		const [code, role] = (this.ctx.getTags(ws)[0] ?? "|").split("|");
-		return { code, role: role as Role };
+	/** Session/fallback kind, id, and role recovered from the socket tag. */
+	private socketIdentity(ws: WebSocket): {
+		kind: "s" | "f";
+		code: string;
+		role: Role;
+	} {
+		const raw = this.ctx.getTags(ws)[0] ?? "|";
+		if (raw.startsWith("f:")) {
+			const [code, role] = raw.slice(2).split("|");
+			return { kind: "f", code, role: role as Role };
+		}
+		const [code, role] = raw.split("|");
+		return { kind: "s", code, role: role as Role };
 	}
 
-	private roleOf(ws: WebSocket): Role {
-		return this.sessionOf(ws).role;
+	/** Session and role, recovered from the tag fixed at acceptWebSocket. */
+	private sessionOf(ws: WebSocket): { code: string; role: Role } {
+		const { code, role } = this.socketIdentity(ws);
+		return { code, role };
 	}
 
 	/**
@@ -727,6 +968,23 @@ export default {
 				return new Response("refused: not a WorkOS URL", { status: 400 });
 			}
 			return Response.redirect(target.toString(), 302);
+		}
+		if (
+			seg.length === 3 &&
+			seg[0] === "f" &&
+			(seg[2] === "device" || seg[2] === "host")
+		) {
+			if (request.headers.get("Origin") !== null) {
+				return new Response("browser clients not allowed", { status: 403 });
+			}
+			if (!(await withinLimit(env.CONNECT_LIMIT, request))) {
+				return tooManyRequests();
+			}
+			if (!(await verifyFallbackToken(env, seg[1]))) {
+				return new Response("invalid fallback token", { status: 401 });
+			}
+			const id = env.SESSIONS.idFromName(fallbackShardName(env, seg[1]));
+			return env.SESSIONS.get(id).fetch(request);
 		}
 		if (
 			seg.length === 3 &&

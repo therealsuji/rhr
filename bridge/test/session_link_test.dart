@@ -47,4 +47,48 @@ void main() {
     expect(isAllowedRelay(Uri.parse('ws://10.0.0.2:8123')), isFalse);
     expect(isAllowedRelay(Uri.parse('wss://10.0.0.2:8123')), isTrue);
   });
+
+  test('resolves and constrains fallback endpoints', () {
+    expect(
+      resolveFallbackEndpoint(
+        'wss://getrhr.dev',
+        path: '/f/fb-abc_123.sig',
+        role: 'device',
+      ),
+      'wss://getrhr.dev/f/fb-abc_123.sig/device',
+    );
+    expect(
+      resolveFallbackEndpoint(
+        'wss://getrhr.dev',
+        url: 'wss://fallback.getrhr.dev/f/fb-abc.sig',
+        role: 'host',
+      ),
+      'wss://fallback.getrhr.dev/f/fb-abc.sig/host',
+    );
+    // Rejects arbitrary external hosts, plaintext off loopback, and traversal.
+    expect(
+      resolveFallbackEndpoint(
+        'wss://getrhr.dev',
+        url: 'wss://evil.example/f/fb-abc',
+        role: 'device',
+      ),
+      isNull,
+    );
+    expect(
+      resolveFallbackEndpoint(
+        'wss://getrhr.dev',
+        url: 'ws://fallback.getrhr.dev/f/fb-abc',
+        role: 'device',
+      ),
+      isNull,
+    );
+    expect(
+      resolveFallbackEndpoint(
+        'wss://getrhr.dev',
+        path: '/s/rhr-aaaa-bbbb-cccc',
+        role: 'device',
+      ),
+      isNull,
+    );
+  });
 }

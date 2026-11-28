@@ -50,6 +50,21 @@ internal class RhrDirectTransport(
 				factoryReady = true
 			}
 		}
+
+		/** The phone's default network. With Wi-Fi and cellular both up, ICE can
+		 *  still pick the other one; the cellular-only tests this serves have one. */
+		fun activeNetwork(context: Context): String {
+			val connectivity = context.getSystemService(ConnectivityManager::class.java)
+			val capabilities = connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
+				?: return "none"
+			return when {
+				capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+				capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+				capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+				capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+				else -> "other"
+			}
+		}
 	}
 
 	private val appContext = context.applicationContext
@@ -76,7 +91,10 @@ internal class RhrDirectTransport(
 			factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
 			val iceServers = listOf(
 				PeerConnection.IceServer.builder("stun:stun.l.google.com:19302")
-					.createIceServer())
+					.createIceServer(),
+				PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478")
+					.createIceServer(),
+			)
 			val configuration = PeerConnection.RTCConfiguration(iceServers)
 			peer = factory?.createPeerConnection(configuration, observer())
 				?: error("WebRTC peer connection could not be created")
@@ -332,7 +350,7 @@ internal class RhrDirectTransport(
 		val remote = candidateFields(event.remote.sdp) ?: return null
 		return JSONObject()
 			.put("t", "path")
-			.put("network", activeNetwork())
+			.put("network", activeNetwork(appContext))
 			.put("family", local.family)
 			.put("protocol", local.protocol)
 			.put("local", local.type)
@@ -352,21 +370,6 @@ internal class RhrDirectTransport(
 			else -> "ipv4"
 		}
 		return CandidateFields(fields[2].lowercase(), family, fields[7])
-	}
-
-	/** The phone's default network. With Wi-Fi and cellular both up, ICE can
-	 *  still pick the other one; the cellular-only tests this serves have one. */
-	private fun activeNetwork(): String {
-		val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
-		val capabilities = connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
-			?: return "none"
-		return when {
-			capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
-			capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-			capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
-			capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
-			else -> "other"
-		}
 	}
 
 	private fun extractMids(sdp: String): Set<String> {
